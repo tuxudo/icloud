@@ -1,4 +1,3 @@
-icon: fa-cloud
 client_tabs:
     icloud:
         view: icloud_tab
