@@ -1,4 +1,4 @@
-i18n_title: icloud.report
+i18n_title: icloud.icloud
 js_link: module/icloud/js/icloud
 not_null_column: icloud.account_id
 table:
