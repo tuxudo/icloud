@@ -1,4 +1,5 @@
 #!/usr/local/munkireport/munkireport-python3
+# Version: 1.2 - Accounts4 Wallet/Freeform/PhoneFaceTime; dscl -list home fallback
 
 import os
 import subprocess
@@ -7,42 +8,276 @@ import re
 import glob
 import platform
 import base64
+import plistlib
+import sqlite3
+import shutil
+import tempfile
 from datetime import datetime, timedelta, tzinfo
-
-from SystemConfiguration import SCDynamicStoreCopyConsoleUser
-
-from ctypes import (CDLL,
-                    Structure,
-                    POINTER,
-                    c_int64,
-                    c_int32,
-                    c_int16,
-                    c_char,
-                    c_uint32)
-from ctypes.util import find_library
 
 sys.path.insert(0, '/usr/local/munkireport')
 
 from munkilib import FoundationPlist
 
-def get_prefs():
+# Accounts4.sqlite dataclass names -> existing MobileMe service fields.
+# Names from ZDATACLASS (com.apple.Dataclass.*) on macOS 27+.
+# Wallet = Shoebox; Freeform = Boards; Photos library = CloudPhotos (and Photos).
+DATACLASS_TO_FIELD = {
+    'Boards': 'freeform_enabled',
+    'Bookmarks': 'bookmarks_enabled',
+    'Calendars': 'calendar_enabled',
+    'CloudPhotos': 'cloud_photo_enabled',
+    'Contacts': 'contacts_enabled',
+    'DeviceLocator': 'find_my_mac_enabled',
+    'Home': 'home_enabled',
+    'KeychainSync': 'keychain_sync_enabled',
+    'Mail': 'mail_and_notes_enabled',
+    'News': 'news_enabled',
+    'Notes': 'notes_enabled',
+    'PhoneFaceTime': 'phonefacetime_enabled',
+    'Photos': 'cloud_photo_enabled',
+    'Reminders': 'reminders_enabled',
+    'SharedStreams': 'shared_streams_enabled',
+    'Shoebox': 'wallet_enabled',
+    'Siri': 'siri_enabled',
+    'Stocks': 'stocks_enabled',
+    'Ubiquity': 'mobile_documents_enabled',
+}
 
-    prefs = ""
-
-    # Get all users' home folders
+def get_user_homes():
+    """Return NFS home directories for local users."""
+    homes = []
+    # Prefer -readall (one call). On some macOS 27 hosts it returns eServerError;
+    # fall back to -list, then /Users directory scan.
     cmd = ['/usr/bin/dscl', '.', '-readall', '/Users', 'NFSHomeDirectory']
     proc = subprocess.Popen(cmd, shell=False, bufsize=-1,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     (output, unused_error) = proc.communicate()
 
-    for user in output.decode().split('\n'):
-        if 'NFSHomeDirectory' in user and '/var/empty' not in user:
-            userpath = user.replace("NFSHomeDirectory: ", "")+'/Library/Preferences/MobileMeAccounts.plist'
-            if os.path.isfile(userpath):
-                prefs = prefs + userpath + "\n"
+    if proc.returncode == 0 and output:
+        for user in output.decode().split('\n'):
+            if 'NFSHomeDirectory' in user and '/var/empty' not in user:
+                home = user.replace("NFSHomeDirectory: ", "").strip()
+                if home and ' ' not in home:
+                    homes.append(home)
+        if homes:
+            return homes
+
+    cmd = ['/usr/bin/dscl', '.', '-list', '/Users', 'NFSHomeDirectory']
+    proc = subprocess.Popen(cmd, shell=False, bufsize=-1,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    (output, unused_error) = proc.communicate()
+    if proc.returncode == 0 and output:
+        for line in output.decode().splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            home = parts[-1].strip()
+            if home and '/var/empty' not in home and ' ' not in home:
+                homes.append(home)
+        if homes:
+            return homes
+
+    for entry in glob.glob('/Users/*'):
+        if _is_person_home(entry):
+            homes.append(entry.rstrip('/'))
+    return homes
+
+def _is_person_home(home):
+    """True for real /Users homes; skips Shared/Guest and system accounts."""
+    if not home or not home.startswith('/Users/'):
+        return False
+    name = os.path.basename(home.rstrip('/'))
+    if not name or name in ('Shared', 'Guest') or name.startswith('.'):
+        return False
+    return os.path.isdir(home)
+
+def get_prefs():
+
+    prefs = ""
+
+    for home in get_user_homes():
+        userpath = home + '/Library/Preferences/MobileMeAccounts.plist'
+        if os.path.isfile(userpath):
+            prefs = prefs + userpath + "\n"
 
     return prefs[:-1]
+
+def _unarchive_blob(blob):
+    """Decode an NSKeyedArchiver blob from Accounts4.sqlite to a Python value."""
+    if not blob:
+        return None
+    try:
+        from Foundation import NSData, NSKeyedUnarchiver
+        data = NSData.dataWithBytes_length_(bytes(blob), len(blob))
+        obj = NSKeyedUnarchiver.unarchiveObjectWithData_(data)
+        if obj is None:
+            return None
+        cls = type(obj).__name__
+        if 'Boolean' in cls:
+            return bool(obj)
+        if cls in ('__NSCFNumber', 'NSCFNumber', 'OC_PythonLong', 'OC_PythonInt'):
+            try:
+                return int(obj.integerValue())
+            except Exception:
+                pass
+        return str(obj)
+    except Exception:
+        pass
+    try:
+        pl = plistlib.loads(blob)
+        objects = pl.get('$objects') if isinstance(pl, dict) else None
+        if not objects:
+            return pl
+        skip = {
+            'NSKeyedArchiver', 'NSMutableString', 'NSString', 'NSNumber',
+            'NSMutableDictionary', 'NSDictionary', 'NSDate', 'NSData',
+            'NSMutableArray', 'NSArray', 'NSMutableData',
+        }
+        for obj in objects[1:]:
+            if isinstance(obj, (int, float, bool)):
+                return obj
+            if isinstance(obj, str) and not obj.startswith('$') and obj not in skip:
+                return obj
+            if isinstance(obj, dict):
+                if 'NS.intval' in obj:
+                    return int(obj['NS.intval'])
+                if 'NS.boolval' in obj:
+                    return bool(obj['NS.boolval'])
+        return None
+    except Exception:
+        return None
+
+def _dataclass_name(blob):
+    if not blob:
+        return None
+    match = re.search(br'com\.apple\.Dataclass\.([A-Za-z0-9]+)', blob)
+    if match:
+        return match.group(1).decode()
+    return None
+
+def _sqlite_truthy(val):
+    if val in (True, 1, '1', 'true', 'True', 'YES'):
+        return 1
+    try:
+        return 1 if int(val) == 1 else 0
+    except Exception:
+        return 0
+
+def process_accounts_db(home):
+    """Read iCloud account state from Accounts4.sqlite (macOS 27+)."""
+    db = os.path.join(home, 'Library/Accounts/Accounts4.sqlite')
+    if not os.path.isfile(db):
+        db = os.path.join(home, 'Library/Accounts/Accounts3.sqlite')
+        if not os.path.isfile(db):
+            return None
+
+    tmpdir = tempfile.mkdtemp(prefix='mr-icloud-')
+    con = None
+    try:
+        for ext in ('', '-wal', '-shm'):
+            src = db + ext
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(tmpdir, os.path.basename(src)))
+        con = sqlite3.connect(os.path.join(tmpdir, os.path.basename(db)))
+        row = con.execute("""
+            SELECT Z_PK, ZUSERNAME, ZIDENTIFIER, ZACCOUNTDESCRIPTION,
+                   ZACTIVE, ZAUTHENTICATED
+            FROM ZACCOUNT
+            WHERE ZACCOUNTTYPE = (
+                SELECT Z_PK FROM ZACCOUNTTYPE
+                WHERE ZIDENTIFIER = 'com.apple.account.AppleAccount'
+            )
+            ORDER BY ZAUTHENTICATED DESC, ZACTIVE DESC, Z_PK
+            LIMIT 1
+        """).fetchone()
+        if not row:
+            return None
+
+        pk, username, ident, desc, active, authenticated = row
+        if not (authenticated or active):
+            return None
+        preffile = {
+            'prefpath': os.path.basename(home.rstrip('/')),
+            'account_id': username or '',
+            'account_uuid': ident or '',
+            'account_description': desc or '',
+            'logged_in': 1,
+        }
+
+        for key, blob in con.execute(
+                "SELECT ZKEY, ZVALUE FROM ZACCOUNTPROPERTY WHERE ZOWNER=?", (pk,)):
+            val = _unarchive_blob(blob)
+            if val is None:
+                continue
+            if key == 'appleId':
+                preffile['account_id'] = str(val)
+            elif key in ('fullName', 'ACPropertyFullName'):
+                preffile['display_name'] = str(val)
+            elif key == 'altDSID':
+                preffile['account_alternate_dsid'] = str(val)
+            elif key == 'personID':
+                preffile['account_dsid'] = val
+            elif key == 'primaryEmailVerified':
+                preffile['primary_email_verified'] = _sqlite_truthy(val)
+            elif key == 'isManagedAppleID':
+                preffile['is_managed_apple_id'] = _sqlite_truthy(val)
+            elif key == 'primaryEmail':
+                preffile['mail_and_notes_email_address'] = str(val)
+
+        try:
+            for (dc_pk,) in con.execute(
+                    "SELECT Z_7ENABLEDDATACLASSES FROM Z_2ENABLEDDATACLASSES "
+                    "WHERE Z_2ENABLEDACCOUNTS=?", (pk,)):
+                blob_row = con.execute(
+                    "SELECT ZNAME FROM ZDATACLASS WHERE Z_PK=?", (dc_pk,)).fetchone()
+                if not blob_row:
+                    continue
+                name = _dataclass_name(blob_row[0])
+                field = DATACLASS_TO_FIELD.get(name)
+                if field:
+                    preffile[field] = 1
+        except Exception:
+            pass
+
+        dummy_pref = os.path.join(home, 'Library/Preferences/MobileMeAccounts.plist')
+        try:
+            preffile.update(get_extra_prefs(dummy_pref))
+        except Exception:
+            pass
+        return preffile
+    except Exception:
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+def process_accounts_dbs(skip_users):
+    """Collect iCloud accounts from sqlite for users without usable MobileMe Accounts data."""
+    out = []
+    for home in get_user_homes():
+        if not _is_person_home(home):
+            continue
+        username = os.path.basename(home.rstrip('/'))
+        if username in skip_users:
+            continue
+        account = process_accounts_db(home)
+        if account:
+            out.append(account)
+    return out
+
+def _mobileme_accounts(pl):
+    """Return the Accounts array, or [] when the key is missing (macOS 27 leftover plists)."""
+    try:
+        accounts = pl.get("Accounts")
+    except (KeyError, TypeError, AttributeError):
+        accounts = None
+    return accounts or []
 
 def process_prefs(prefs):
 
@@ -51,9 +286,15 @@ def process_prefs(prefs):
 
     out = []
     for pref in prefs.split('\n'):
-        pl = FoundationPlist.readPlist(pref)
-        for account in pl["Accounts"]:
-            preffile = {'account_id':'', 'logged_in': '1'}
+        try:
+            pl = FoundationPlist.readPlist(pref)
+            accounts = _mobileme_accounts(pl)
+        except Exception:
+            continue
+        for account in accounts:
+            # Default logged_in to 1 (assume signed in if account exists)
+            # Will be overridden by LoggedIn key if present
+            preffile = {'account_id':'', 'logged_in': 1}
             for item in account:
                 preffile['prefpath'] = pref.replace("/Library/Preferences/MobileMeAccounts.plist", "").replace("/Users/", "")
                 if item == 'AccountAlternateDSID':
@@ -69,6 +310,7 @@ def process_prefs(prefs):
                 elif item == 'DisplayName':
                     preffile['display_name'] = account[item]
                 elif item == 'LoggedIn':
+                    # Use LoggedIn key if present (overrides default)
                     preffile['logged_in'] = to_bool(account[item])
                 elif item == 'ShouldConfigure':
                     preffile['should_configure'] = to_bool(account[item])
@@ -126,24 +368,27 @@ def get_extra_prefs(pref):
     # Get iCloud Drive settings, if Darwin version is greater than 16 (Sierra)
     if getOsVersion() > 16:
         finderpath = pref.replace("MobileMeAccounts.plist", "com.apple.finder.plist")
-        if os.path.isfile(finderpath):
-            pl = FoundationPlist.readPlist(finderpath)
-            preffile['clouddesktop_declined_upgrade'] = 0
-            preffile['clouddesktop_desktop_enabled'] = 0
-            preffile['clouddesktop_documents_enabled'] = 0
-            preffile['clouddesktop_drive_enabled'] = 0
-            preffile['clouddesktop_first_sync_down_complete'] = 0
-            for item in pl:
-                if item == 'FXICloudDriveDeclinedUpgrade':
-                        preffile['clouddesktop_declined_upgrade'] = to_bool(pl[item])
-                elif item == 'FXICloudDriveDesktop':
-                        preffile['clouddesktop_desktop_enabled'] = to_bool(pl[item])
-                elif item == 'FXICloudDriveDocuments':
-                        preffile['clouddesktop_documents_enabled'] = to_bool(pl[item])
-                elif item == 'FXICloudDriveEnabled':
-                        preffile['clouddesktop_drive_enabled'] = to_bool(pl[item])
-                elif item == 'FXICloudDriveFirstSyncDownComplete':
-                        preffile['clouddesktop_first_sync_down_complete'] = to_bool(pl[item])
+        try:
+            if os.path.isfile(finderpath):
+                pl = FoundationPlist.readPlist(finderpath)
+                preffile['clouddesktop_declined_upgrade'] = 0
+                preffile['clouddesktop_desktop_enabled'] = 0
+                preffile['clouddesktop_documents_enabled'] = 0
+                preffile['clouddesktop_drive_enabled'] = 0
+                preffile['clouddesktop_first_sync_down_complete'] = 0
+                for item in pl:
+                    if item == 'FXICloudDriveDeclinedUpgrade':
+                            preffile['clouddesktop_declined_upgrade'] = to_bool(pl[item])
+                    elif item == 'FXICloudDriveDesktop':
+                            preffile['clouddesktop_desktop_enabled'] = to_bool(pl[item])
+                    elif item == 'FXICloudDriveDocuments':
+                            preffile['clouddesktop_documents_enabled'] = to_bool(pl[item])
+                    elif item == 'FXICloudDriveEnabled':
+                            preffile['clouddesktop_drive_enabled'] = to_bool(pl[item])
+                    elif item == 'FXICloudDriveFirstSyncDownComplete':
+                            preffile['clouddesktop_first_sync_down_complete'] = to_bool(pl[item])
+        except Exception:
+            pass
 
     # Try to get iCloud Photo Library settings
     try:
@@ -151,6 +396,7 @@ def get_extra_prefs(pref):
         if os.path.isfile(photospath):
             pl = FoundationPlist.readPlist(photospath)
             preffile['cloud_photo_enabled'] = 0
+            preffile['shared_streams_enabled'] = 0
             for item in pl:            
                 if item == 'com.apple.photo.icloud.cloudphoto':
                         preffile['cloud_photo_enabled'] = to_bool(pl[item])
@@ -164,7 +410,6 @@ def get_extra_prefs(pref):
         pass
 
     # Get iMessages in iCloud settings, if OS version is greater than 10.13.4 (Darwin 1750)
-    # Messages in the Cloud was introduced with 10.13.5 (Darwin 17.6.0)
     if getOsVersionLonger() > 1750:
         madridpath = pref.replace("MobileMeAccounts.plist", "com.apple.madrid.plist")
         try:
@@ -172,11 +417,12 @@ def get_extra_prefs(pref):
                 pl = FoundationPlist.readPlist(madridpath)
                 preffile['imessage_syncing_enabled'] = 0
                 preffile['imessage_currently_syncing'] = 0
-                if item == 'CloudKitSyncingEnabled':
-                    preffile['imessage_syncing_enabled'] = to_bool(pl[item])
-                elif item == 'CloudKitIsSyncing':
-                    preffile['imessage_currently_syncing'] = to_bool(pl[item])
-        except:
+                for item in pl:
+                    if item == 'CloudKitSyncingEnabled':
+                        preffile['imessage_syncing_enabled'] = to_bool(pl[item])
+                    elif item == 'CloudKitIsSyncing':
+                        preffile['imessage_currently_syncing'] = to_bool(pl[item])
+        except Exception:
             pass
 
     # Get Siri settings, if OS version is greater than 10.12 (Darwin 16)
@@ -186,92 +432,13 @@ def get_extra_prefs(pref):
             if os.path.isfile(siripath):
                 pl = FoundationPlist.readPlist(siripath)
                 preffile['siri_enabled'] = 0
-                if item == 'Cloud Sync Enabled':
-                    preffile['siri_enabled'] = to_bool(pl[item])
-        except:
+                for item in pl:
+                    if item == 'Cloud Sync Enabled':
+                        preffile['siri_enabled'] = to_bool(pl[item])
+        except Exception:
             pass
 
     return preffile
-
-def get_private_relay_status():
-    """
-    Get iCloud Private Relay status for the current user.
-    Returns tuple (username, status) where status is 1 if enabled, 0 if disabled.
-    Returns (None, None) if not available.
-    Based on brunerd's iCloudPrivateRelayStatus.sh script.
-    Only works on macOS 12 (Monterey) and later.
-    """
-
-    try:
-        # Get the current user
-        username = current_user()
-        if username == False:
-            return (None, None)
-
-        # Export the preference domain data using launchctl asuser
-        domain = 'com.apple.networkserviceproxy'
-        export_cmd = ['/bin/launchctl', 'asuser', get_uid(username), 'sudo', '-u', username, '/usr/bin/defaults', 'export', domain, '-']
-        proc = subprocess.Popen(export_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        parent_data, _ = proc.communicate()
-
-        if not parent_data:
-            return (None, None)
-
-        # Parse the parent plist
-        parent_plist = FoundationPlist.readPlistFromString(parent_data)
-
-        # Get the NSPServiceStatusManagerInfo key which contains embedded plist data
-        if 'NSPServiceStatusManagerInfo' not in parent_plist:
-            return (None, None)
-
-        encoded_data = parent_plist['NSPServiceStatusManagerInfo']
-
-        # Convert NSCFData to bytes
-        decoded_data = bytes(encoded_data)
-
-        # Parse the embedded plist
-        embedded_plist = FoundationPlist.readPlistFromString(decoded_data)
-
-        # Navigate to the PrivacyProxyServiceStatus
-        # The structure is: $objects[1].PrivacyProxyServiceStatus
-        if '$objects' in embedded_plist and len(embedded_plist['$objects']) > 1:
-            obj = embedded_plist['$objects'][1]
-            # Check if obj has keys (works for both dict and ObjC NSDictionary)
-            if hasattr(obj, 'keys') and 'PrivacyProxyServiceStatus' in obj:
-                status = obj['PrivacyProxyServiceStatus']
-                return (username, 1 if status == 1 else 0)
-
-        return (None, None)
-
-    except Exception as e:
-        # If anything fails, return None (unknown)
-        return (None, None)
-
-def current_user():
-
-    # local constants
-    c = CDLL(find_library("System"))
-    username = (SCDynamicStoreCopyConsoleUser(None, None, None) or [None])[0]
-    username = [username,""][username in ["loginwindow", None, ""]]
-
-    # If we can't get the current user, get last console login
-    if username == "":
-        return False
-    else:
-        return username
-
-def get_uid(username):
-
-    # Decode if username is bytes
-    if isinstance(username, bytes):
-        username = username.decode("utf-8", errors="ignore")
-
-    cmd = ['/usr/bin/id', '-u', username]
-    proc = subprocess.Popen(cmd, shell=False, bufsize=-1,
-                            stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    (output, unused_error) = proc.communicate()
-    return output.decode("utf-8", errors="ignore").strip()
 
 def to_bool(s):
     if s == True:
@@ -295,24 +462,95 @@ def getOsVersionLonger():
     darwin_version_tuple = platform.release().replace(".","")
     return int(darwin_version_tuple)
 
+def get_private_relay_status():
+    """
+    Get iCloud Private Relay status for the console user.
+    Returns tuple (username, status) where status is 1 if enabled, 0 if disabled.
+    Returns (None, None) if not available.
+    Based on brunerd's iCloudPrivateRelayStatus.sh script.
+    Only works on macOS 12 (Monterey) and later.
+    """
+    # Only for Monterey and up (macOS 12+, Darwin 21+)
+    if getOsVersion() < 21:
+        return (None, None)
+    
+    try:
+        # Get the console user
+        console_user_cmd = ['/usr/bin/stat', '-f', '%Su', '/dev/console']
+        proc = subprocess.Popen(console_user_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        console_user, _ = proc.communicate()
+        console_user = console_user.decode().strip()
+        
+        if not console_user or console_user == 'root':
+            return (None, None)
+        
+        # Get the console user's UID
+        uid_cmd = ['/usr/bin/stat', '-f', '%u', '/dev/console']
+        proc = subprocess.Popen(uid_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        uid, _ = proc.communicate()
+        uid = uid.decode().strip()
+        
+        # Export the preference domain data using launchctl asuser
+        domain = 'com.apple.networkserviceproxy'
+        export_cmd = ['/bin/launchctl', 'asuser', uid, 'sudo', '-u', console_user, 
+                      '/usr/bin/defaults', 'export', domain, '-']
+        proc = subprocess.Popen(export_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        parent_data, _ = proc.communicate()
+        
+        if not parent_data:
+            return (None, None)
+        
+        # Parse the parent plist
+        parent_plist = FoundationPlist.readPlistFromString(parent_data)
+        
+        # Get the NSPServiceStatusManagerInfo key which contains embedded plist data
+        if 'NSPServiceStatusManagerInfo' not in parent_plist:
+            return (None, None)
+        
+        encoded_data = parent_plist['NSPServiceStatusManagerInfo']
+        
+        # Convert NSCFData to bytes
+        decoded_data = bytes(encoded_data)
+        
+        # Parse the embedded plist
+        embedded_plist = FoundationPlist.readPlistFromString(decoded_data)
+        
+        # Navigate to the PrivacyProxyServiceStatus
+        # The structure is: $objects[1].PrivacyProxyServiceStatus
+        if '$objects' in embedded_plist and len(embedded_plist['$objects']) > 1:
+            obj = embedded_plist['$objects'][1]
+            # Check if obj has keys (works for both dict and ObjC NSDictionary)
+            if hasattr(obj, 'keys') and 'PrivacyProxyServiceStatus' in obj:
+                status = obj['PrivacyProxyServiceStatus']
+                return (console_user, 1 if status == 1 else 0)
+        
+        return (None, None)
+        
+    except Exception as e:
+        # If anything fails, return None (unknown)
+        return (None, None)
+
 def main():
     """Main"""
 
     # Get information about iCloud accounts
     prefs = get_prefs()
     result = process_prefs(prefs)
+    skip_users = set()
+    for account in result:
+        if account.get('prefpath'):
+            skip_users.add(account['prefpath'])
+    result.extend(process_accounts_dbs(skip_users))
 
-    # Private Relay only for Darwin version is greater than 21 (Monterey)
-    if getOsVersion() < 21:
-        # Get Private Relay status for console user
-        username, private_relay_status = get_private_relay_status()
-        
-        # Add Private Relay status only to the console user's account
-        # prefpath contains the username (home folder name)
-        if private_relay_status is not None:
-            for account in result:
-                if 'prefpath' in account and account['prefpath'] == username:
-                    account['private_relay_enabled'] = private_relay_status
+    # Get Private Relay status for console user
+    console_user, private_relay_status = get_private_relay_status()
+    
+    # Add Private Relay status only to the console user's account
+    # prefpath contains the username (home folder name)
+    if console_user is not None and private_relay_status is not None:
+        for account in result:
+            if 'prefpath' in account and account['prefpath'] == console_user:
+                account['private_relay_enabled'] = private_relay_status
 
     # Write iCloud results to cache
     cachedir = '%s/cache' % os.path.dirname(os.path.realpath(__file__))
