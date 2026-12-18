@@ -3,6 +3,10 @@ iCloud Module
 
 Gets data about iCloud accounts that are on the clients.
 
+On macOS 27 and later, `MobileMeAccounts.plist` is often absent. Some upgraded Macs still have a leftover copy without an `Accounts` array. The client script uses that plist when it still contains accounts, otherwise each user's `Library/Accounts/Accounts4.sqlite` (enabled dataclasses and account properties) plus the existing Finder / Photos / Messages / Siri preference files.
+
+Accounts4 dataclass names that differ from MobileMe service names: `Shoebox` → Wallet, `Boards` → Freeform, `PhoneFaceTime` → FaceTime/Phone, `CloudPhotos` (and `Photos`) → iCloud Photos.
+
 Table Schema
 ---
 

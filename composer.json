@@ -1,5 +1,5 @@
 {
-  "license":"MIT",
-  "name":"tuxudo/icloud",
-  "description":"iCloud module for munkireport."
+    "license": "MIT",
+    "name": "tuxudo/icloud",
+    "description": "iCloud module for munkireport."
 }

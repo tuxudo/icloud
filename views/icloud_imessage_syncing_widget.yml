@@ -2,7 +2,7 @@ type: button
 widget_id: icloud_imessage_syncing-widget
 api_url: /module/icloud/get_button_widget/imessage_syncing_enabled
 i18n_title: icloud.imessage_syncing_enabled
-i18n_tooltip: "Shows iMessage sync status across all clients."
+i18n_tooltip: "Red: iMessage sync on. Green: off."
 icon: fa-commenting-o
 listing_link: /show/listing/icloud/icloud
 buttons:

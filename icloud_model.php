@@ -50,7 +50,7 @@ class Icloud_model extends \Model
         $this->rs['news_enabled'] = 0;
         $this->rs['stocks_enabled'] = 0;
         $this->rs['private_relay_enabled'] = 0;
-        $this->rs['private_relay_enabled'] = 0;
+        $this->rs['wallet_enabled'] = 0;
         $this->rs['phonefacetime_enabled'] = 0;
         $this->rs['freeform_enabled'] = 0;
 
