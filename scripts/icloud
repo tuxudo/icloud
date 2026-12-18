@@ -1,5 +1,4 @@
 #!/usr/local/munkireport/munkireport-python3
-# Version: 1.2 - Accounts4 Wallet/Freeform/PhoneFaceTime; dscl -list home fallback
 
 import os
 import subprocess
